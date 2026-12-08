@@ -14,7 +14,7 @@ Add the dependency to `mach.toml`:
 ```toml
 [dep.encoding]
 git = "https://github.com/briar-systems/mach-encoding"
-ref = "branch/dev"
+version = "^0.1.0"
 ```
 
 Then import each module by its source path in the package:
