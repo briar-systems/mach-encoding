@@ -37,12 +37,14 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
         2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80
     };
 
-    # avx2 needs os ymm support that std cannot probe yet, so only a target selecting it runs it
-    val SELECTED_AVX2: bool = $mach.build.ext.avx2 == 1;
-
     fun have_ssse3() bool {
         if (isa.SELECTED_SSSE3) { ret true; }
         ret cpu.features().ssse3;
+    }
+
+    fun have_avx2() bool {
+        if (isa.SELECTED_AVX2) { ret true; }
+        ret cpu.features().avx2;
     }
 
     # 12 bytes to 16 characters a block, while 16 bytes are readable
@@ -295,7 +297,7 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
         offsets[11] = table[62] - 62;
         offsets[12] = table[63] - 63;
         var done: usize = 0;
-        if (SELECTED_AVX2) { done = encode_avx2(src, src_len, dst, ?offsets[0]); }
+        if (have_avx2()) { done = encode_avx2(src, src_len, dst, ?offsets[0]); }
         ret done + encode_ssse3(?src[done], src_len - done, ?dst[done / 3 * 4], ?offsets[0]);
     }
 
@@ -310,7 +312,7 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
     pub fun decode(src: *u8, src_len: usize, dst: *u8, dst_len: usize, values: *u8) usize {
         if (src_len < 16 || dst_len < 16 || !have_ssse3()) { ret 0; }
         var done: usize = 0;
-        if (SELECTED_AVX2) { done = decode_avx2(src, src_len, dst, dst_len); }
+        if (have_avx2()) { done = decode_avx2(src, src_len, dst, dst_len); }
         val out: usize = done / 4 * 3;
         ret done + decode_ssse3(?src[done], src_len - done, ?dst[out], dst_len - out);
     }
