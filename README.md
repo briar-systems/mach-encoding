@@ -23,7 +23,7 @@ Then import each module by its source path in the package:
 use encoding.base64;
 ```
 
-`base64.encode` writes padded standard base64 and `base64.encode_url` writes unpadded url-safe base64, each sized by `base64.encoded_len`. `base64.decode` reads either alphabet, padded or not, into a buffer sized by `base64.decoded_len`.
+`base64.encode` writes padded standard base64 and `base64.encode_url` writes unpadded url-safe base64, each sized by `base64.encoded_len`. `base64.decode` reads either alphabet, padded or not, into a buffer sized by `base64.decoded_len`. Whole blocks run on SSSE3 on x86_64 (detected at run time, and AVX2 where the target selects it) and on Advanced SIMD on aarch64, with the scalar loop for the rest.
 
 
 ## Contributing
