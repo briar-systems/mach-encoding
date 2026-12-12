@@ -1,0 +1,438 @@
+# vector base64 kernels: each converts whole blocks and returns the input consumed, the scalar loop does the rest
+
+use std.types.bool.bool;
+use std.types.bool.true;
+use std.types.size.usize;
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    use std.system.cpu;
+    use isa: std.system.cpu.features;
+
+    # encode constants (Muła): gather, field masks and multipliers, then the 51, 26, 13 reduction
+    #[align(16)]
+    val ENCODE_K: [128]u8 = [128]u8{
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+        0x00, 0xfc, 0xc0, 0x0f, 0x00, 0xfc, 0xc0, 0x0f, 0x00, 0xfc, 0xc0, 0x0f, 0x00, 0xfc, 0xc0, 0x0f,
+        0x40, 0x00, 0x00, 0x04, 0x40, 0x00, 0x00, 0x04, 0x40, 0x00, 0x00, 0x04, 0x40, 0x00, 0x00, 0x04,
+        0xf0, 0x03, 0x3f, 0x00, 0xf0, 0x03, 0x3f, 0x00, 0xf0, 0x03, 0x3f, 0x00, 0xf0, 0x03, 0x3f, 0x00,
+        0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01,
+        51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51,
+        26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+        13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13
+    };
+
+    # decode constants: class masks by low and high nibble, nibble mask, offsets, fixups, madd weights, gather
+    #[align(16)]
+    val DECODE_K: [176]u8 = [176]u8{
+        0x85, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x83, 0x9a, 0x9b, 0x9a, 0x9b, 0x92,
+        0x80, 0x80, 0x01, 0x02, 0x04, 0x08, 0x04, 0x10, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f,
+        0, 0, 0, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 19, 0, 17, 0, 16,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        95, 95, 95, 95, 95, 95, 95, 95, 95, 95, 95, 95, 95, 95, 95, 95,
+        33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
+        0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01,
+        0x00, 0x10, 0x01, 0x00, 0x00, 0x10, 0x01, 0x00, 0x00, 0x10, 0x01, 0x00, 0x00, 0x10, 0x01, 0x00,
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80
+    };
+
+    # avx2 needs os ymm support that std cannot probe yet, so only a target selecting it runs it
+    val SELECTED_AVX2: bool = $mach.build.ext.avx2 == 1;
+
+    fun have_ssse3() bool {
+        if (isa.SELECTED_SSSE3) { ret true; }
+        ret cpu.features().ssse3;
+    }
+
+    # 12 bytes to 16 characters a block, while 16 bytes are readable
+    #[extension("ssse3")]
+    fun encode_ssse3(src: *u8, src_len: usize, dst: *u8, offsets: *u8) usize {
+        val k:    *u8   = ?ENCODE_K[0];
+        var done: usize = 0;
+        asm x86-64 {
+            mov rsi, {src}
+            mov rdi, {dst}
+            mov rcx, {src_len}
+            mov rax, {k}
+            mov rdx, {offsets}
+            movdqa xmm8, [rax]
+            movdqa xmm9, [rax + 16]
+            movdqa xmm10, [rax + 32]
+            movdqa xmm11, [rax + 48]
+            movdqa xmm12, [rax + 64]
+            movdqa xmm13, [rax + 80]
+            movdqa xmm14, [rax + 96]
+            movdqa xmm15, [rax + 112]
+            movdqu xmm7, [rdx]
+            xor r8, r8
+            1:
+            cmp rcx, 16
+            jb 2f
+            movdqu xmm0, [rsi + r8]
+            pshufb xmm0, xmm8
+            movdqa xmm1, xmm0
+            pand xmm0, xmm9
+            pmulhuw xmm0, xmm10
+            pand xmm1, xmm11
+            pmullw xmm1, xmm12
+            por xmm0, xmm1
+            movdqa xmm1, xmm0
+            psubusb xmm1, xmm13
+            movdqa xmm2, xmm14
+            pcmpgtb xmm2, xmm0
+            pand xmm2, xmm15
+            por xmm1, xmm2
+            movdqa xmm3, xmm7
+            pshufb xmm3, xmm1
+            paddb xmm0, xmm3
+            movdqu [rdi], xmm0
+            add r8, 12
+            add rdi, 16
+            sub rcx, 12
+            jmp 1b
+            2:
+            mov {done}, r8
+        }
+        ret done;
+    }
+
+    # 16 characters to 12 bytes a block, while 16 output bytes fit, up to the first
+    # block holding a character outside both alphabets
+    #[extension("ssse3")]
+    fun decode_ssse3(src: *u8, src_len: usize, dst: *u8, dst_len: usize) usize {
+        val k:    *u8   = ?DECODE_K[0];
+        var done: usize = 0;
+        asm x86-64 {
+            mov rsi, {src}
+            mov rdi, {dst}
+            mov rcx, {src_len}
+            mov rdx, {dst_len}
+            mov rax, {k}
+            movdqa xmm8, [rax]
+            movdqa xmm9, [rax + 16]
+            movdqa xmm10, [rax + 32]
+            movdqa xmm11, [rax + 48]
+            movdqa xmm12, [rax + 64]
+            movdqa xmm13, [rax + 80]
+            movdqa xmm14, [rax + 96]
+            movdqa xmm15, [rax + 112]
+            pxor xmm7, xmm7
+            xor r8, r8
+            1:
+            cmp rcx, 16
+            jb 2f
+            cmp rdx, 16
+            jb 2f
+            movdqu xmm0, [rsi + r8]
+            movdqa xmm1, xmm0
+            psrld xmm1, 4
+            pand xmm1, xmm10
+            movdqa xmm2, xmm0
+            pand xmm2, xmm10
+            movdqa xmm3, xmm8
+            pshufb xmm3, xmm2
+            movdqa xmm4, xmm9
+            pshufb xmm4, xmm1
+            pand xmm3, xmm4
+            pcmpeqb xmm3, xmm7
+            pmovmskb r9d, xmm3
+            cmp r9d, 0xffff
+            jne 2f
+            movdqa xmm3, xmm11
+            pshufb xmm3, xmm1
+            movdqa xmm4, xmm12
+            pshufb xmm4, xmm2
+            pcmpeqb xmm1, xmm13
+            pand xmm4, xmm1
+            pandn xmm1, xmm3
+            por xmm4, xmm1
+            movdqa xmm5, xmm0
+            pcmpeqb xmm5, xmm14
+            pand xmm5, xmm15
+            paddb xmm4, xmm5
+            paddb xmm0, xmm4
+            pmaddubsw xmm0, [rax + 128]
+            pmaddwd xmm0, [rax + 144]
+            pshufb xmm0, [rax + 160]
+            movdqu [rdi], xmm0
+            add r8, 16
+            add rdi, 12
+            sub rcx, 16
+            sub rdx, 12
+            jmp 1b
+            2:
+            mov {done}, r8
+        }
+        ret done;
+    }
+
+    # 24 bytes to 32 characters a block, while 28 bytes are readable, each
+    # 128-bit lane running the ssse3 block on its own 12 bytes
+    #[extension("avx2")]
+    fun encode_avx2(src: *u8, src_len: usize, dst: *u8, offsets: *u8) usize {
+        val k:    *u8   = ?ENCODE_K[0];
+        var done: usize = 0;
+        asm x86-64 {
+            mov rsi, {src}
+            mov rdi, {dst}
+            mov rcx, {src_len}
+            mov rax, {k}
+            mov rdx, {offsets}
+            vbroadcasti128 ymm8, [rax]
+            vbroadcasti128 ymm9, [rax + 16]
+            vbroadcasti128 ymm10, [rax + 32]
+            vbroadcasti128 ymm11, [rax + 48]
+            vbroadcasti128 ymm12, [rax + 64]
+            vbroadcasti128 ymm13, [rax + 80]
+            vbroadcasti128 ymm14, [rax + 96]
+            vbroadcasti128 ymm15, [rax + 112]
+            vbroadcasti128 ymm7, [rdx]
+            xor r8, r8
+            1:
+            cmp rcx, 28
+            jb 2f
+            vmovdqu xmm0, [rsi + r8]
+            vinserti128 ymm0, ymm0, [rsi + r8 + 12], 1
+            vpshufb ymm0, ymm0, ymm8
+            vpand ymm1, ymm0, ymm11
+            vpand ymm0, ymm0, ymm9
+            vpmulhuw ymm0, ymm0, ymm10
+            vpmullw ymm1, ymm1, ymm12
+            vpor ymm0, ymm0, ymm1
+            vpsubusb ymm1, ymm0, ymm13
+            vpcmpgtb ymm2, ymm14, ymm0
+            vpand ymm2, ymm2, ymm15
+            vpor ymm1, ymm1, ymm2
+            vpshufb ymm3, ymm7, ymm1
+            vpaddb ymm0, ymm0, ymm3
+            vmovdqu [rdi], ymm0
+            add r8, 24
+            add rdi, 32
+            sub rcx, 24
+            jmp 1b
+            2:
+            vzeroupper
+            mov {done}, r8
+        }
+        ret done;
+    }
+
+    # 32 characters to 24 bytes a block, while 28 output bytes fit, up to the
+    # first block holding a character outside both alphabets
+    #[extension("avx2")]
+    fun decode_avx2(src: *u8, src_len: usize, dst: *u8, dst_len: usize) usize {
+        val k:    *u8   = ?DECODE_K[0];
+        var done: usize = 0;
+        asm x86-64 {
+            mov rsi, {src}
+            mov rdi, {dst}
+            mov rcx, {src_len}
+            mov rdx, {dst_len}
+            mov rax, {k}
+            vbroadcasti128 ymm8, [rax]
+            vbroadcasti128 ymm9, [rax + 16]
+            vbroadcasti128 ymm10, [rax + 32]
+            vbroadcasti128 ymm11, [rax + 48]
+            vbroadcasti128 ymm12, [rax + 64]
+            vbroadcasti128 ymm13, [rax + 80]
+            vbroadcasti128 ymm14, [rax + 96]
+            vbroadcasti128 ymm15, [rax + 112]
+            vbroadcasti128 ymm6, [rax + 128]
+            vbroadcasti128 ymm7, [rax + 144]
+            vbroadcasti128 ymm5, [rax + 160]
+            xor r8, r8
+            1:
+            cmp rcx, 32
+            jb 2f
+            cmp rdx, 28
+            jb 2f
+            vmovdqu ymm0, [rsi + r8]
+            vpsrld ymm1, ymm0, 4
+            vpand ymm1, ymm1, ymm10
+            vpand ymm2, ymm0, ymm10
+            vpshufb ymm3, ymm8, ymm2
+            vpshufb ymm4, ymm9, ymm1
+            vptest ymm3, ymm4
+            jnz 2f
+            vpshufb ymm3, ymm11, ymm1
+            vpshufb ymm4, ymm12, ymm2
+            vpcmpeqb ymm1, ymm1, ymm13
+            vpblendvb ymm3, ymm3, ymm4, ymm1
+            vpcmpeqb ymm4, ymm0, ymm14
+            vpand ymm4, ymm4, ymm15
+            vpaddb ymm3, ymm3, ymm4
+            vpaddb ymm0, ymm0, ymm3
+            vpmaddubsw ymm0, ymm0, ymm6
+            vpmaddwd ymm0, ymm0, ymm7
+            vpshufb ymm0, ymm0, ymm5
+            vextracti128 xmm1, ymm0, 1
+            vmovdqu [rdi], xmm0
+            vmovdqu [rdi + 12], xmm1
+            add r8, 32
+            add rdi, 24
+            sub rcx, 32
+            sub rdx, 24
+            jmp 1b
+            2:
+            vzeroupper
+            mov {done}, r8
+        }
+        ret done;
+    }
+
+    # encode whole blocks, returning the bytes consumed, a multiple of 3
+    # ---
+    # src:     source bytes
+    # src_len: number of source bytes
+    # dst:     destination, room for src_len / 3 * 4 characters
+    # table:   the 64-character alphabet, whose first 62 are A-Z a-z 0-9
+    # ret:     bytes consumed, each 3 written as 4 characters
+    pub fun encode(src: *u8, src_len: usize, dst: *u8, table: *u8) usize {
+        if (src_len < 16 || !have_ssse3()) { ret 0; }
+        # the offset from each reduced index to its character
+        var offsets: [16]u8 = [16]u8{71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 0, 0, 65, 0, 0};
+        offsets[11] = table[62] - 62;
+        offsets[12] = table[63] - 63;
+        var done: usize = 0;
+        if (SELECTED_AVX2) { done = encode_avx2(src, src_len, dst, ?offsets[0]); }
+        ret done + encode_ssse3(?src[done], src_len - done, ?dst[done / 3 * 4], ?offsets[0]);
+    }
+
+    # decode whole blocks of either alphabet, returning the characters consumed
+    # ---
+    # src:     base64 characters, no padding
+    # src_len: number of characters
+    # dst:     destination
+    # dst_len: room in dst
+    # values:  the 256-entry value table, unread here, since DECODE_K holds the same classes
+    # ret:     characters consumed, a multiple of 4, each 4 written as 3 bytes
+    pub fun decode(src: *u8, src_len: usize, dst: *u8, dst_len: usize, values: *u8) usize {
+        if (src_len < 16 || dst_len < 16 || !have_ssse3()) { ret 0; }
+        var done: usize = 0;
+        if (SELECTED_AVX2) { done = decode_avx2(src, src_len, dst, dst_len); }
+        val out: usize = done / 4 * 3;
+        ret done + decode_ssse3(?src[done], src_len - done, ?dst[out], dst_len - out);
+    }
+}
+$or ($mach.build.arch == $mach.arch.aarch64) {
+    # 48 bytes to 64 characters a block, the four 6-bit fields split by ld3 and
+    # looked up in the alphabet held in four registers
+    fun encode_neon(src: *u8, src_len: usize, dst: *u8, table: *u8) usize {
+        var done: usize = 0;
+        asm armv8-a {
+            mov x10, {src}
+            mov x11, {dst}
+            mov x12, {src_len}
+            mov x13, {table}
+            ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x13]
+            movi v20.16b, 0x3f
+            mov x14, 0
+            1:
+            cmp x12, 48
+            b.lo 2f
+            ld3 {v0.16b, v1.16b, v2.16b}, [x10], 48
+            ushr v3.16b, v0.16b, 2
+            ushr v4.16b, v1.16b, 4
+            sli v4.16b, v0.16b, 4
+            and v4.16b, v4.16b, v20.16b
+            ushr v5.16b, v2.16b, 6
+            sli v5.16b, v1.16b, 2
+            and v5.16b, v5.16b, v20.16b
+            and v6.16b, v2.16b, v20.16b
+            tbl v3.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v3.16b
+            tbl v4.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v4.16b
+            tbl v5.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v5.16b
+            tbl v6.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v6.16b
+            st4 {v3.16b, v4.16b, v5.16b, v6.16b}, [x11], 64
+            add x14, x14, 48
+            sub x12, x12, 48
+            b 1b
+            2:
+            mov {done}, x14
+        }
+        ret done;
+    }
+
+    # 64 characters to 48 bytes a block, while 48 output bytes fit, up to the
+    # first block holding a character outside both alphabets. tbl looks up the
+    # low 64 characters and tbx the next 64, so a character at or above 0x80
+    # reads 0 and is refused by its high bit instead
+    fun decode_neon(src: *u8, src_len: usize, dst: *u8, dst_len: usize, table: *u8) usize {
+        var done: usize = 0;
+        asm armv8-a {
+            mov x10, {src}
+            mov x11, {dst}
+            mov x12, {src_len}
+            mov x13, {dst_len}
+            mov x15, {table}
+            ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x15], 64
+            ld1 {v20.16b, v21.16b, v22.16b, v23.16b}, [x15]
+            movi v24.16b, 0x40
+            movi v25.16b, 0xc0
+            mov x14, 0
+            1:
+            cmp x12, 64
+            b.lo 2f
+            cmp x13, 48
+            b.lo 2f
+            ld4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x10]
+            orr v26.16b, v0.16b, v1.16b
+            orr v27.16b, v2.16b, v3.16b
+            orr v26.16b, v26.16b, v27.16b
+            sub v4.16b, v0.16b, v24.16b
+            sub v5.16b, v1.16b, v24.16b
+            sub v6.16b, v2.16b, v24.16b
+            sub v7.16b, v3.16b, v24.16b
+            tbl v0.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v0.16b
+            tbl v1.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v1.16b
+            tbl v2.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v2.16b
+            tbl v3.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v3.16b
+            tbx v0.16b, {v20.16b, v21.16b, v22.16b, v23.16b}, v4.16b
+            tbx v1.16b, {v20.16b, v21.16b, v22.16b, v23.16b}, v5.16b
+            tbx v2.16b, {v20.16b, v21.16b, v22.16b, v23.16b}, v6.16b
+            tbx v3.16b, {v20.16b, v21.16b, v22.16b, v23.16b}, v7.16b
+            orr v27.16b, v0.16b, v1.16b
+            orr v27.16b, v27.16b, v2.16b
+            orr v27.16b, v27.16b, v3.16b
+            ushr v26.16b, v26.16b, 1
+            orr v27.16b, v27.16b, v26.16b
+            and v27.16b, v27.16b, v25.16b
+            umaxv b27, v27.16b
+            umov w9, v27.b[0]
+            cbnz w9, 2f
+            ushr v4.16b, v1.16b, 4
+            sli v4.16b, v0.16b, 2
+            ushr v5.16b, v2.16b, 2
+            sli v5.16b, v1.16b, 4
+            mov v6.16b, v3.16b
+            sli v6.16b, v2.16b, 6
+            st3 {v4.16b, v5.16b, v6.16b}, [x11], 48
+            add x10, x10, 64
+            add x14, x14, 64
+            sub x12, x12, 64
+            sub x13, x13, 48
+            b 1b
+            2:
+            mov {done}, x14
+        }
+        ret done;
+    }
+
+    pub fun encode(src: *u8, src_len: usize, dst: *u8, table: *u8) usize {
+        ret encode_neon(src, src_len, dst, table);
+    }
+
+    pub fun decode(src: *u8, src_len: usize, dst: *u8, dst_len: usize, values: *u8) usize {
+        ret decode_neon(src, src_len, dst, dst_len, values);
+    }
+}
+$or {
+    pub fun encode(src: *u8, src_len: usize, dst: *u8, table: *u8) usize {
+        ret 0;
+    }
+
+    pub fun decode(src: *u8, src_len: usize, dst: *u8, dst_len: usize, values: *u8) usize {
+        ret 0;
+    }
+}

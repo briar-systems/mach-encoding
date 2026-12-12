@@ -7,6 +7,8 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
 
+use encoding.base64.vector;
+
 val STD_TABLE: [64]u8 = [64]u8{
     65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
     81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102,
@@ -66,9 +68,12 @@ fun encode_with_table(src: *u8, src_len: usize, dst: *u8, dst_len: usize, table:
         ret 0;
     }
 
-    var i: usize = 0;
-    var j: usize = 0;
+    val done: usize = vector.encode(src, src_len, dst, table);
+    ret encode_from(src, src_len, dst, table, pad, done, done / 3 * 4);
+}
 
+# the scalar encoder from source offset i and output offset j to the end
+fun encode_from(src: *u8, src_len: usize, dst: *u8, table: *u8, pad: bool, i: usize, j: usize) usize {
     for (i + 2 < src_len) {
         val b0: u8 = src[i];
         val b1: u8 = src[i + 1];
@@ -162,9 +167,13 @@ pub fun decode(src: *u8, src_len: usize, dst: *u8, dst_len: usize) usize {
 
     if (dst_len < total_out) { ret 0; }
 
-    var i: usize = 0;
-    var j: usize = 0;
+    val done: usize = vector.decode(src, data_len, dst, total_out, ?DECODE_TABLE[0]);
+    ret decode_from(src, data_len, dst, done, done / 4 * 3);
+}
 
+# the scalar decoder of data_len unpadded characters from source offset i and
+# output offset j to the end, 0 on a character outside both alphabets
+fun decode_from(src: *u8, data_len: usize, dst: *u8, i: usize, j: usize) usize {
     for (i + 3 < data_len) {
         val a: u8 = DECODE_TABLE[src[i]::usize];
         val b: u8 = DECODE_TABLE[src[i + 1]::usize];
@@ -243,5 +252,96 @@ test base64__decode {
     if (decode("Zm9vY"::*u8, 5, ?test_buf[0], 256) != 0)                   { ret 7; }
     if (decode("Zm9v"::*u8, 4, ?test_buf[0], 2) != 0)                      { ret 8; }
     if (decoded_len(3) != 2 || decoded_len(8) != 6)                        { ret 9; }
+    ret 0;
+}
+
+#[testing]
+var test_src: [4096]u8;
+
+#[testing]
+var test_text: [5468]u8;
+
+#[testing]
+var test_want: [5468]u8;
+
+#[testing]
+var test_got: [5468]u8;
+
+#[testing]
+var test_seed: u64 = 0x9e3779b97f4a7c15;
+
+#[testing]
+fun next_byte() u8 {
+    test_seed = test_seed ^ (test_seed << 13);
+    test_seed = test_seed ^ (test_seed >> 7);
+    test_seed = test_seed ^ (test_seed << 17);
+    ret (test_seed >> 32)::u8;
+}
+
+# whether n bytes of both outputs agree
+#[testing]
+fun same(n: usize) bool {
+    var k: usize = 0;
+    for (k < n) {
+        if (test_want[k] != test_got[k]) { ret false; }
+        k = k + 1;
+    }
+    ret true;
+}
+
+test base64__vector_matches_scalar_at_every_length {
+    var n: usize = 0;
+    for (n <= 4096) {
+        var k: usize = 0;
+        for (k < n) {
+            test_src[k] = next_byte();
+            k           = k + 1;
+        }
+        val src:  *u8   = ?test_src[0];
+        val want: usize = encode_from(src, n, ?test_want[0], ?STD_TABLE[0], true, 0, 0);
+        if (encode(src, n, ?test_got[0], 5468) != want || !same(want + 1)) { ret 1; }
+        val want_url: usize = encode_from(src, n, ?test_want[0], ?URL_TABLE[0], false, 0, 0);
+        if (encode_url(src, n, ?test_got[0], 5468) != want_url || !same(want_url + 1)) { ret 2; }
+        # the url text, unpadded, decodes back through both paths
+        k = 0;
+        for (k < want_url) {
+            test_text[k] = test_want[k];
+            k            = k + 1;
+        }
+        val back: usize = decode_from(?test_text[0], want_url, ?test_want[0], 0, 0);
+        if (back != n)                                                                             { ret 3; }
+        if (decode(?test_text[0], want_url, ?test_got[0], decoded_len(want_url)) != n || !same(n)) { ret 4; }
+        # room past the output stays untouched
+        test_got[n] = 0xa5;
+        if (decode(?test_text[0], want_url, ?test_got[0], 5468) != n || test_got[n] != 0xa5) { ret 5; }
+        n = n + 1;
+    }
+    ret 0;
+}
+
+test base64__vector_refuses_every_byte_outside_the_alphabets {
+    # 64 characters mixing both alphabets, then each byte value at each position
+    val valid: [64]u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    var pos:   usize  = 0;
+    for (pos < 64) {
+        var c: usize = 0;
+        for (c < 256) {
+            var k: usize = 0;
+            for (k < 64) {
+                test_text[k] = valid[k];
+                k            = k + 1;
+            }
+            test_text[pos] = c::u8;
+            # a trailing '=' is padding, which decode strips before either path
+            var len: usize = 64;
+            if (c == '=' && pos == 63) { len = 63; }
+            val want: usize = decode_from(?test_text[0], len, ?test_want[0], 0, 0);
+            if (decode(?test_text[0], 64, ?test_got[0], 48) != want) { ret 1; }
+            if (want != 0 && !same(want))                            { ret 2; }
+            if (want == 0 && DECODE_TABLE[c] != 255)                 { ret 3; }
+            c = c + 1;
+        }
+        pos = pos + 1;
+    }
     ret 0;
 }
