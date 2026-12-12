@@ -167,7 +167,7 @@ pub fun decode(src: *u8, src_len: usize, dst: *u8, dst_len: usize) usize {
 
     if (dst_len < total_out) { ret 0; }
 
-    val done: usize = vector.decode(src, data_len, dst, dst_len, ?DECODE_TABLE[0]);
+    val done: usize = vector.decode(src, data_len, dst, total_out, ?DECODE_TABLE[0]);
     ret decode_from(src, data_len, dst, done, done / 4 * 3);
 }
 
@@ -311,6 +311,9 @@ test base64__vector_matches_scalar_at_every_length {
         val back: usize = decode_from(?test_text[0], want_url, ?test_want[0], 0, 0);
         if (back != n)                                                                             { ret 3; }
         if (decode(?test_text[0], want_url, ?test_got[0], decoded_len(want_url)) != n || !same(n)) { ret 4; }
+        # room past the output stays untouched
+        test_got[n] = 0xa5;
+        if (decode(?test_text[0], want_url, ?test_got[0], 5468) != n || test_got[n] != 0xa5) { ret 5; }
         n = n + 1;
     }
     ret 0;
