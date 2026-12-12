@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-12
+
+### Changed
+
+- base64 encode and decode run vector kernels: AVX2 or SSSE3 on x86_64, chosen at run time, and NEON on aarch64. The scalar loop finishes each tail and still refuses every invalid character exactly as before (#15, #17).
+- The std range is `^10.11.0`, for its run-time AVX2 probe (#17).
+
+### Fixed
+
+- x86_64 decode could write up to 4 zero bytes past the decoded output when the destination had room beyond it (#15).
+
 ## [0.1.2] - 2026-12-11
 
 ### Changed
