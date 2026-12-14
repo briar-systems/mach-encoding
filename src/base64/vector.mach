@@ -8,17 +8,19 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
     use std.system.cpu;
     use isa: std.system.cpu.features;
 
-    # encode constants (Muła): gather, field masks and multipliers, then the 51, 26, 13 reduction
+    # encode constants (Muła): gather, field masks and multipliers, then the 51 and 25 of the reduction,
+    # then the avx2 gather for a 32-byte load four bytes before its block, the low lane's bytes at 4 to 15
     #[align(16)]
-    val ENCODE_K: [128]u8 = [128]u8{
+    val ENCODE_K: [144]u8 = [144]u8{
         1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
         0x00, 0xfc, 0xc0, 0x0f, 0x00, 0xfc, 0xc0, 0x0f, 0x00, 0xfc, 0xc0, 0x0f, 0x00, 0xfc, 0xc0, 0x0f,
         0x40, 0x00, 0x00, 0x04, 0x40, 0x00, 0x00, 0x04, 0x40, 0x00, 0x00, 0x04, 0x40, 0x00, 0x00, 0x04,
         0xf0, 0x03, 0x3f, 0x00, 0xf0, 0x03, 0x3f, 0x00, 0xf0, 0x03, 0x3f, 0x00, 0xf0, 0x03, 0x3f, 0x00,
         0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01,
         51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51,
-        26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
-        13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13
+        25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+        5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14,
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10
     };
 
     # decode constants: class masks by low and high nibble, nibble mask, offsets, fixups, madd weights, gather
@@ -65,7 +67,6 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
             movdqa xmm12, [rax + 64]
             movdqa xmm13, [rax + 80]
             movdqa xmm14, [rax + 96]
-            movdqa xmm15, [rax + 112]
             movdqu xmm7, [rdx]
             xor r8, r8
             1:
@@ -81,10 +82,9 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
             por xmm0, xmm1
             movdqa xmm1, xmm0
             psubusb xmm1, xmm13
-            movdqa xmm2, xmm14
-            pcmpgtb xmm2, xmm0
-            pand xmm2, xmm15
-            por xmm1, xmm2
+            movdqa xmm2, xmm0
+            pcmpgtb xmm2, xmm14
+            psubb xmm1, xmm2
             movdqa xmm3, xmm7
             pshufb xmm3, xmm1
             paddb xmm0, xmm3
@@ -171,6 +171,9 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
 
     # 24 bytes to 32 characters a block, while 28 bytes are readable, each
     # 128-bit lane running the ssse3 block on its own 12 bytes
+    #
+    # past the first block, one 32-byte load four bytes before the block fills
+    # both lanes, and blocks go four to a trip while 100 bytes are readable
     #[extension("avx2")]
     fun encode_avx2(src: *u8, src_len: usize, dst: *u8, offsets: *u8) usize {
         val k:    *u8   = ?ENCODE_K[0];
@@ -181,6 +184,9 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
             mov rcx, {src_len}
             mov rax, {k}
             mov rdx, {offsets}
+            xor r8, r8
+            cmp rcx, 28
+            jb 2f
             vbroadcasti128 ymm8, [rax]
             vbroadcasti128 ymm9, [rax + 16]
             vbroadcasti128 ymm10, [rax + 32]
@@ -188,14 +194,10 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
             vbroadcasti128 ymm12, [rax + 64]
             vbroadcasti128 ymm13, [rax + 80]
             vbroadcasti128 ymm14, [rax + 96]
-            vbroadcasti128 ymm15, [rax + 112]
+            vmovdqu ymm6, [rax + 112]
             vbroadcasti128 ymm7, [rdx]
-            xor r8, r8
-            1:
-            cmp rcx, 28
-            jb 2f
-            vmovdqu xmm0, [rsi + r8]
-            vinserti128 ymm0, ymm0, [rsi + r8 + 12], 1
+            vmovdqu xmm0, [rsi]
+            vinserti128 ymm0, ymm0, [rsi + 12], 1
             vpshufb ymm0, ymm0, ymm8
             vpand ymm1, ymm0, ymm11
             vpand ymm0, ymm0, ymm9
@@ -203,18 +205,96 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
             vpmullw ymm1, ymm1, ymm12
             vpor ymm0, ymm0, ymm1
             vpsubusb ymm1, ymm0, ymm13
-            vpcmpgtb ymm2, ymm14, ymm0
-            vpand ymm2, ymm2, ymm15
-            vpor ymm1, ymm1, ymm2
+            vpcmpgtb ymm2, ymm0, ymm14
+            vpsubb ymm1, ymm1, ymm2
+            vpshufb ymm3, ymm7, ymm1
+            vpaddb ymm0, ymm0, ymm3
+            vmovdqu [rdi], ymm0
+            mov r8, 24
+            add rdi, 32
+            sub rcx, 24
+            3:
+            cmp rcx, 100
+            jb 4f
+            vmovdqu ymm0, [rsi + r8 - 4]
+            vpshufb ymm0, ymm0, ymm6
+            vpand ymm1, ymm0, ymm11
+            vpand ymm0, ymm0, ymm9
+            vpmulhuw ymm0, ymm0, ymm10
+            vpmullw ymm1, ymm1, ymm12
+            vpor ymm0, ymm0, ymm1
+            vpsubusb ymm1, ymm0, ymm13
+            vpcmpgtb ymm2, ymm0, ymm14
+            vpsubb ymm1, ymm1, ymm2
+            vpshufb ymm3, ymm7, ymm1
+            vpaddb ymm0, ymm0, ymm3
+            vmovdqu [rdi], ymm0
+            vmovdqu ymm0, [rsi + r8 + 20]
+            vpshufb ymm0, ymm0, ymm6
+            vpand ymm1, ymm0, ymm11
+            vpand ymm0, ymm0, ymm9
+            vpmulhuw ymm0, ymm0, ymm10
+            vpmullw ymm1, ymm1, ymm12
+            vpor ymm0, ymm0, ymm1
+            vpsubusb ymm1, ymm0, ymm13
+            vpcmpgtb ymm2, ymm0, ymm14
+            vpsubb ymm1, ymm1, ymm2
+            vpshufb ymm3, ymm7, ymm1
+            vpaddb ymm0, ymm0, ymm3
+            vmovdqu [rdi + 32], ymm0
+            vmovdqu ymm0, [rsi + r8 + 44]
+            vpshufb ymm0, ymm0, ymm6
+            vpand ymm1, ymm0, ymm11
+            vpand ymm0, ymm0, ymm9
+            vpmulhuw ymm0, ymm0, ymm10
+            vpmullw ymm1, ymm1, ymm12
+            vpor ymm0, ymm0, ymm1
+            vpsubusb ymm1, ymm0, ymm13
+            vpcmpgtb ymm2, ymm0, ymm14
+            vpsubb ymm1, ymm1, ymm2
+            vpshufb ymm3, ymm7, ymm1
+            vpaddb ymm0, ymm0, ymm3
+            vmovdqu [rdi + 64], ymm0
+            vmovdqu ymm0, [rsi + r8 + 68]
+            vpshufb ymm0, ymm0, ymm6
+            vpand ymm1, ymm0, ymm11
+            vpand ymm0, ymm0, ymm9
+            vpmulhuw ymm0, ymm0, ymm10
+            vpmullw ymm1, ymm1, ymm12
+            vpor ymm0, ymm0, ymm1
+            vpsubusb ymm1, ymm0, ymm13
+            vpcmpgtb ymm2, ymm0, ymm14
+            vpsubb ymm1, ymm1, ymm2
+            vpshufb ymm3, ymm7, ymm1
+            vpaddb ymm0, ymm0, ymm3
+            vmovdqu [rdi + 96], ymm0
+            add r8, 96
+            add rdi, 128
+            sub rcx, 96
+            jmp 3b
+            4:
+            cmp rcx, 28
+            jb 5f
+            vmovdqu ymm0, [rsi + r8 - 4]
+            vpshufb ymm0, ymm0, ymm6
+            vpand ymm1, ymm0, ymm11
+            vpand ymm0, ymm0, ymm9
+            vpmulhuw ymm0, ymm0, ymm10
+            vpmullw ymm1, ymm1, ymm12
+            vpor ymm0, ymm0, ymm1
+            vpsubusb ymm1, ymm0, ymm13
+            vpcmpgtb ymm2, ymm0, ymm14
+            vpsubb ymm1, ymm1, ymm2
             vpshufb ymm3, ymm7, ymm1
             vpaddb ymm0, ymm0, ymm3
             vmovdqu [rdi], ymm0
             add r8, 24
             add rdi, 32
             sub rcx, 24
-            jmp 1b
-            2:
+            jmp 4b
+            5:
             vzeroupper
+            2:
             mov {done}, r8
         }
         ret done;
@@ -293,9 +373,9 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
     pub fun encode(src: *u8, src_len: usize, dst: *u8, table: *u8) usize {
         if (src_len < 16 || !have_ssse3()) { ret 0; }
         # the offset from each reduced index to its character
-        var offsets: [16]u8 = [16]u8{71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 0, 0, 65, 0, 0};
-        offsets[11] = table[62] - 62;
-        offsets[12] = table[63] - 63;
+        var offsets: [16]u8 = [16]u8{65, 71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 0, 0, 0, 0};
+        offsets[12] = table[62] - 62;
+        offsets[13] = table[63] - 63;
         var done: usize = 0;
         if (have_avx2()) { done = encode_avx2(src, src_len, dst, ?offsets[0]); }
         ret done + encode_ssse3(?src[done], src_len - done, ?dst[done / 3 * 4], ?offsets[0]);
